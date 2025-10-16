@@ -8,12 +8,17 @@
 (define-constant err-report-expired (err u106))
 (define-constant err-already-voted (err u107))
 (define-constant err-invalid-status (err u108))
+(define-constant err-alert-cooldown (err u109))
+(define-constant err-emergency-only (err u110))
 
 (define-data-var next-report-id uint u1)
 (define-data-var min-verification-threshold uint u3)
 (define-data-var report-expiry-blocks uint u1440)
 (define-data-var min-reporter-reputation int 0)
 (define-data-var governance-voting-period uint u720)
+(define-data-var emergency-alert-cooldown uint u144)
+(define-data-var min-emergency-reputation int 200)
+(define-data-var next-alert-id uint u1)
 
 (define-map incident-reports
     { report-id: uint }
@@ -80,6 +85,42 @@
 
 (define-data-var next-proposal-id uint u1)
 
+(define-map emergency-alerts
+    { alert-id: uint }
+    {
+        broadcaster: principal,
+        alert-type: (string-ascii 30),
+        location: (string-ascii 100),
+        description: (string-ascii 300),
+        severity-level: uint,
+        broadcast-time: uint,
+        expires-at: uint,
+        active: bool,
+        confirmation-count: uint,
+    }
+)
+
+(define-map user-alert-activity
+    { user: principal }
+    {
+        last-alert-broadcast: uint,
+        total-alerts-sent: uint,
+        confirmed-alerts: uint,
+        false-alerts: uint,
+    }
+)
+
+(define-map alert-confirmations
+    {
+        alert-id: uint,
+        confirmer: principal,
+    }
+    {
+        confirmed: bool,
+        timestamp: uint,
+    }
+)
+
 (define-private (get-user-reputation (user principal))
     (default-to {
         reputation-score: 0,
@@ -126,6 +167,29 @@
 
 (define-private (is-report-expired (report-timestamp uint))
     (> stacks-block-height (+ report-timestamp (var-get report-expiry-blocks)))
+)
+
+(define-private (get-user-alert-activity (user principal))
+    (default-to {
+        last-alert-broadcast: u0,
+        total-alerts-sent: u0,
+        confirmed-alerts: u0,
+        false-alerts: u0,
+    }
+        (map-get? user-alert-activity { user: user })
+    )
+)
+
+(define-private (is-alert-on-cooldown (user principal))
+    (let ((activity (get-user-alert-activity user)))
+        (< (+ (get last-alert-broadcast activity) (var-get emergency-alert-cooldown))
+           stacks-block-height
+        )
+    )
+)
+
+(define-private (is-alert-expired (alert-expires uint))
+    (> stacks-block-height alert-expires)
 )
 
 (define-public (submit-incident-report
@@ -340,6 +404,151 @@
     )
 )
 
+(define-public (broadcast-emergency-alert
+        (alert-type (string-ascii 30))
+        (location (string-ascii 100))
+        (description (string-ascii 300))
+        (severity-level uint)
+    )
+    (let (
+            (broadcaster tx-sender)
+            (alert-id (var-get next-alert-id))
+            (broadcaster-rep (get-user-reputation broadcaster))
+            (current-activity (get-user-alert-activity broadcaster))
+        )
+        (asserts!
+            (>= (get reputation-score broadcaster-rep)
+                (var-get min-emergency-reputation)
+            )
+            err-insufficient-reputation
+        )
+        (asserts! (is-alert-on-cooldown broadcaster) err-alert-cooldown)
+        (asserts! (<= severity-level u5) err-invalid-input)
+        (asserts! (>= severity-level u3) err-emergency-only)
+        (asserts! (> (len alert-type) u0) err-invalid-input)
+        (asserts! (> (len location) u0) err-invalid-input)
+        (asserts! (> (len description) u5) err-invalid-input)
+
+        (let ((alert-duration (if (>= severity-level u5) u288 u144)))
+            (map-set emergency-alerts { alert-id: alert-id } {
+                broadcaster: broadcaster,
+                alert-type: alert-type,
+                location: location,
+                description: description,
+                severity-level: severity-level,
+                broadcast-time: stacks-block-height,
+                expires-at: (+ stacks-block-height alert-duration),
+                active: true,
+                confirmation-count: u0,
+            })
+
+            (map-set user-alert-activity { user: broadcaster }
+                (merge current-activity {
+                    last-alert-broadcast: stacks-block-height,
+                    total-alerts-sent: (+ (get total-alerts-sent current-activity) u1),
+                })
+            )
+
+            (var-set next-alert-id (+ alert-id u1))
+            (unwrap-panic (update-user-reputation broadcaster 5 u0 u0))
+            (ok alert-id)
+        )
+    )
+)
+
+(define-public (confirm-emergency-alert (alert-id uint) (is-confirmed bool))
+    (let (
+            (confirmer tx-sender)
+            (alert (unwrap! (map-get? emergency-alerts { alert-id: alert-id })
+                err-not-found
+            ))
+            (confirmer-rep (get-user-reputation confirmer))
+        )
+        (asserts! (get active alert) err-invalid-status)
+        (asserts! (not (is-alert-expired (get expires-at alert)))
+            err-report-expired
+        )
+        (asserts!
+            (is-none (map-get? alert-confirmations {
+                alert-id: alert-id,
+                confirmer: confirmer,
+            }))
+            err-already-voted
+        )
+        (asserts! (not (is-eq confirmer (get broadcaster alert))) err-unauthorized)
+        (asserts! (>= (get reputation-score confirmer-rep) 25)
+            err-insufficient-reputation
+        )
+
+        (map-set alert-confirmations {
+            alert-id: alert-id,
+            confirmer: confirmer,
+        } {
+            confirmed: is-confirmed,
+            timestamp: stacks-block-height,
+        })
+
+        (let (
+                (new-confirmation-count (if is-confirmed
+                    (+ (get confirmation-count alert) u1)
+                    (get confirmation-count alert)
+                ))
+            )
+            (map-set emergency-alerts { alert-id: alert-id }
+                (merge alert {
+                    confirmation-count: new-confirmation-count,
+                })
+            )
+
+            (if is-confirmed
+                (begin
+                    (unwrap-panic (update-user-reputation confirmer 3 u0 u0))
+                    (if (>= new-confirmation-count u3)
+                        (let ((broadcaster-activity (get-user-alert-activity (get broadcaster alert))))
+                            (map-set user-alert-activity { user: (get broadcaster alert) }
+                                (merge broadcaster-activity {
+                                    confirmed-alerts: (+ (get confirmed-alerts broadcaster-activity) u1),
+                                })
+                            )
+                            (unwrap-panic (update-user-reputation (get broadcaster alert) 15 u0 u0))
+                            (ok "confirmed")
+                        )
+                        (ok "pending")
+                    )
+                )
+                (begin
+                    (unwrap-panic (update-user-reputation confirmer 1 u0 u0))
+                    (ok "rejected")
+                )
+            )
+        )
+    )
+)
+
+(define-public (deactivate-alert (alert-id uint))
+    (let (
+            (caller tx-sender)
+            (alert (unwrap! (map-get? emergency-alerts { alert-id: alert-id })
+                err-not-found
+            ))
+        )
+        (asserts! 
+            (or 
+                (is-eq caller (get broadcaster alert))
+                (is-eq caller contract-owner)
+            )
+            err-unauthorized
+        )
+        (asserts! (get active alert) err-invalid-status)
+
+        (map-set emergency-alerts { alert-id: alert-id }
+            (merge alert { active: false })
+        )
+
+        (ok true)
+    )
+)
+
 (define-public (execute-proposal (proposal-id uint))
     (let ((proposal (unwrap! (map-get? governance-proposals { proposal-id: proposal-id })
             err-not-found
@@ -395,12 +604,41 @@
     })
 )
 
+(define-read-only (get-emergency-alert (alert-id uint))
+    (map-get? emergency-alerts { alert-id: alert-id })
+)
+
+(define-read-only (get-alert-confirmation
+        (alert-id uint)
+        (confirmer principal)
+    )
+    (map-get? alert-confirmations {
+        alert-id: alert-id,
+        confirmer: confirmer,
+    })
+)
+
+(define-read-only (get-user-alert-stats (user principal))
+    (get-user-alert-activity user)
+)
+
+(define-read-only (get-active-alerts)
+    {
+        next-alert-id: (var-get next-alert-id),
+        emergency-cooldown: (var-get emergency-alert-cooldown),
+        min-emergency-reputation: (var-get min-emergency-reputation),
+    }
+)
+
 (define-read-only (get-contract-info)
     {
         next-report-id: (var-get next-report-id),
         next-proposal-id: (var-get next-proposal-id),
+        next-alert-id: (var-get next-alert-id),
         min-verification-threshold: (var-get min-verification-threshold),
         report-expiry-blocks: (var-get report-expiry-blocks),
         min-reporter-reputation: (var-get min-reporter-reputation),
+        emergency-alert-cooldown: (var-get emergency-alert-cooldown),
+        min-emergency-reputation: (var-get min-emergency-reputation),
     }
 )
