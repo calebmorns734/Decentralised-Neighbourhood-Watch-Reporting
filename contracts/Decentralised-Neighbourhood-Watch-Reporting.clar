@@ -10,6 +10,7 @@
 (define-constant err-invalid-status (err u108))
 (define-constant err-alert-cooldown (err u109))
 (define-constant err-emergency-only (err u110))
+(define-constant err-edit-window (err u111))
 
 (define-data-var next-report-id uint u1)
 (define-data-var min-verification-threshold uint u3)
@@ -19,6 +20,7 @@
 (define-data-var emergency-alert-cooldown uint u144)
 (define-data-var min-emergency-reputation int 200)
 (define-data-var next-alert-id uint u1)
+(define-data-var report-edit-window uint u50)
 
 (define-map incident-reports
     { report-id: uint }
@@ -182,8 +184,11 @@
 
 (define-private (is-alert-on-cooldown (user principal))
     (let ((activity (get-user-alert-activity user)))
-        (< (+ (get last-alert-broadcast activity) (var-get emergency-alert-cooldown))
-           stacks-block-height
+        (<
+            (+ (get last-alert-broadcast activity)
+                (var-get emergency-alert-cooldown)
+            )
+            stacks-block-height
         )
     )
 )
@@ -429,7 +434,10 @@
         (asserts! (> (len location) u0) err-invalid-input)
         (asserts! (> (len description) u5) err-invalid-input)
 
-        (let ((alert-duration (if (>= severity-level u5) u288 u144)))
+        (let ((alert-duration (if (>= severity-level u5)
+                u288
+                u144
+            )))
             (map-set emergency-alerts { alert-id: alert-id } {
                 broadcaster: broadcaster,
                 alert-type: alert-type,
@@ -456,7 +464,10 @@
     )
 )
 
-(define-public (confirm-emergency-alert (alert-id uint) (is-confirmed bool))
+(define-public (confirm-emergency-alert
+        (alert-id uint)
+        (is-confirmed bool)
+    )
     (let (
             (confirmer tx-sender)
             (alert (unwrap! (map-get? emergency-alerts { alert-id: alert-id })
@@ -475,7 +486,9 @@
             }))
             err-already-voted
         )
-        (asserts! (not (is-eq confirmer (get broadcaster alert))) err-unauthorized)
+        (asserts! (not (is-eq confirmer (get broadcaster alert)))
+            err-unauthorized
+        )
         (asserts! (>= (get reputation-score confirmer-rep) 25)
             err-insufficient-reputation
         )
@@ -488,16 +501,12 @@
             timestamp: stacks-block-height,
         })
 
-        (let (
-                (new-confirmation-count (if is-confirmed
-                    (+ (get confirmation-count alert) u1)
-                    (get confirmation-count alert)
-                ))
-            )
+        (let ((new-confirmation-count (if is-confirmed
+                (+ (get confirmation-count alert) u1)
+                (get confirmation-count alert)
+            )))
             (map-set emergency-alerts { alert-id: alert-id }
-                (merge alert {
-                    confirmation-count: new-confirmation-count,
-                })
+                (merge alert { confirmation-count: new-confirmation-count })
             )
 
             (if is-confirmed
@@ -506,11 +515,11 @@
                     (if (>= new-confirmation-count u3)
                         (let ((broadcaster-activity (get-user-alert-activity (get broadcaster alert))))
                             (map-set user-alert-activity { user: (get broadcaster alert) }
-                                (merge broadcaster-activity {
-                                    confirmed-alerts: (+ (get confirmed-alerts broadcaster-activity) u1),
-                                })
+                                (merge broadcaster-activity { confirmed-alerts: (+ (get confirmed-alerts broadcaster-activity) u1) })
                             )
-                            (unwrap-panic (update-user-reputation (get broadcaster alert) 15 u0 u0))
+                            (unwrap-panic (update-user-reputation (get broadcaster alert) 15 u0
+                                u0
+                            ))
                             (ok "confirmed")
                         )
                         (ok "pending")
@@ -532,8 +541,8 @@
                 err-not-found
             ))
         )
-        (asserts! 
-            (or 
+        (asserts!
+            (or
                 (is-eq caller (get broadcaster alert))
                 (is-eq caller contract-owner)
             )
@@ -545,6 +554,39 @@
             (merge alert { active: false })
         )
 
+        (ok true)
+    )
+)
+
+(define-public (edit-incident-report
+        (report-id uint)
+        (location (string-ascii 100))
+        (incident-type (string-ascii 50))
+        (description (string-ascii 500))
+    )
+    (let (
+            (caller tx-sender)
+            (report (unwrap! (map-get? incident-reports { report-id: report-id })
+                err-not-found
+            ))
+            (elapsed (- stacks-block-height (get timestamp report)))
+        )
+        (asserts! (is-eq caller (get reporter report)) err-unauthorized)
+        (asserts! (is-eq (get status report) "pending") err-invalid-status)
+        (asserts! (not (is-report-expired (get timestamp report)))
+            err-report-expired
+        )
+        (asserts! (<= elapsed (var-get report-edit-window)) err-edit-window)
+        (asserts! (> (len location) u0) err-invalid-input)
+        (asserts! (> (len incident-type) u0) err-invalid-input)
+        (asserts! (> (len description) u5) err-invalid-input)
+        (map-set incident-reports { report-id: report-id }
+            (merge report {
+                location: location,
+                incident-type: incident-type,
+                description: description,
+            })
+        )
         (ok true)
     )
 )
@@ -640,5 +682,6 @@
         min-reporter-reputation: (var-get min-reporter-reputation),
         emergency-alert-cooldown: (var-get emergency-alert-cooldown),
         min-emergency-reputation: (var-get min-emergency-reputation),
+        report-edit-window: (var-get report-edit-window),
     }
 )
